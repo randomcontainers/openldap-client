@@ -1,0 +1,294 @@
+name: openldap-client
+title: OpenLDAP client
+summary: Searches and changes LDAP directories with ldapsearch, ldapmodify, ldapadd, ldapdelete, ldappasswd and the other OpenLDAP command line clients.
+homepage: https://www.openldap.org/
+# OpenLDAP is under version 2.8 of its own license. Compiled into the tools
+# under other terms: changes by Novell (version 2.0.1 of that license), the
+# queue macros from 4.4BSD (BSD-4-Clause-UC), the Base64 routines (ISC), and
+# code with the permissive notices of the University of Michigan and of PADL
+# Software. All license texts are in the image.
+license: OLDAP-2.8 AND OLDAP-2.0.1 AND BSD-4-Clause-UC AND ISC AND LicenseRef-UMich-LDAP AND LicenseRef-PADL
+upstream:
+  source: html-index
+  url: https://www.openldap.org/software/download/OpenLDAP/openldap-release/
+  # The directory also holds the long-term support series 2.6. The highest
+  # version is built. The tarball's Last-Modified header is the release date.
+  pattern: 'href="openldap-(2\.\d+\.\d+)\.tgz"'
+  versioning: semver
+  version: 2.7.2
+  cooldown: 48h
+  # The checksum file next to the tarball is SHA3-512, so the signature is
+  # what ties the archive to the project.
+  artifact:
+    url: https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-{version}.tgz
+    signature: https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-{version}.tgz.asc
+    sha256: aad731aa22118ff327b9b4ddfc4b6f18ef9476586205da88a532e90940b523d2
+image:
+  entrypoint: [ldapsearch]
+  cmd: [-VV]
+test:
+  - |
+    # -VV prints the version of the tool and of libldap on stderr.
+    number=$(echo "$VERSION" | { IFS=. read -r a b c; printf '%d%02d%02d' "$a" "$b" "$c"; })
+    for tool in ldapsearch ldapmodify ldapadd ldapdelete ldapmodrdn ldappasswd ldapwhoami ldapcompare ldapexop ldapvc; do
+      "$tool" -VV > version.txt 2>&1 || { echo "$tool -VV failed:" >&2; cat version.txt >&2; exit 1; }
+      for want in "$tool: @(#) \$OpenLDAP: " " $VERSION (" "(LDAP library: OpenLDAP $number)"; do
+        grep -Fq "$want" version.txt || { echo "$tool -VV does not print '$want':" >&2; cat version.txt >&2; exit 1; }
+      done
+    done
+    # Put a URL together and take it apart again.
+    url='ldap://ldap.example.com:389/ou=people,dc=example,dc=com?cn,mail?sub?(cn=Ada%20Lovelace)'
+    got=$(ldapurl -h ldap.example.com -b ou=people,dc=example,dc=com -a cn,mail -s sub -f '(cn=Ada Lovelace)')
+    test "$got" = "$url" || { echo "ldapurl printed '$got'" >&2; exit 1; }
+    printf '%s\n' 'scheme: ldap' 'host: ldap.example.com' 'port: 389' 'dn: ou=people,dc=example,dc=com' \
+      'selector: cn' 'selector: mail' 'scope: sub' 'filter: (cn=Ada Lovelace)' > url.want
+    ldapurl -H "$url" > url.txt
+    cmp url.want url.txt || { echo 'ldapurl -H printed:' >&2; cat url.txt >&2; exit 1; }
+    # With -n, ldapmodify reads the LDIF and connects to nothing.
+    cat > people.ldif <<'LDIF'
+    dn: uid=ada,ou=people,dc=example,dc=com
+    objectClass: inetOrgPerson
+    uid: ada
+    cn: Ada Lovelace
+    sn: Lovelace
+    mail: ada@example.com
+    LDIF
+    cat > change.ldif <<'LDIF'
+    dn: uid=ada,ou=people,dc=example,dc=com
+    changetype: modify
+    replace: mail
+    mail: ada@example.org
+    -
+    add: description
+    description:: Q291bnRlc3MgWm/DqyA=
+    LDIF
+    printf '!adding new entry "uid=ada,ou=people,dc=example,dc=com"\n\n!modifying entry "uid=ada,ou=people,dc=example,dc=com"\n\n' > ldif.want
+    { ldapadd -n -f people.ldif; ldapmodify -n -f change.ldif; } > ldif.txt 2> ldif.err || { echo 'valid LDIF was refused:' >&2; cat ldif.txt ldif.err >&2; exit 1; }
+    cmp ldif.want ldif.txt || { echo 'ldapadd -n and ldapmodify -n printed:' >&2; cat ldif.txt >&2; exit 1; }
+    sed 's/^mail: /mail /' people.ldif > bad.ldif
+    if ldapadd -n -f bad.ldif > bad.txt 2>&1; then echo 'LDIF without a colon was accepted:' >&2; cat bad.txt >&2; exit 1; fi
+    grep -Fq 'ldapadd: invalid format (line 6) entry: "uid=ada,ou=people,dc=example,dc=com"' bad.txt \
+      || { echo 'ldapadd printed for bad LDIF:' >&2; cat bad.txt >&2; exit 1; }
+    # Nothing listens on port 3899.
+    rc=0
+    ldapwhoami -x -H ldap://127.0.0.1:3899 > refused.txt 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -Fq "Can't contact LDAP server (-1)" refused.txt; then
+      echo "ldapwhoami exited with $rc for a closed port:" >&2; cat refused.txt >&2; exit 1
+    fi
+  - |
+    # A scripted LDAP server on 127.0.0.1:3890, run by perl (Ubuntu) or busybox nc
+    # (Alpine). It answers each request by its type and the text in it, and logs
+    # what it was sent. hex writes bytes, tlv wraps its input as a BER element.
+    cat > ber.sh <<'SH'
+    hex() { for b in "$@"; do printf '%b' "\\0$(printf %o "0x$b")"; done; }
+    tlv() {
+      f=$(mktemp)
+      cat > "$f"
+      n=$(wc -c < "$f")
+      hex "$1" 82 "$(printf %x $((n / 256)))" "$(printf %x $((n % 256)))"
+      cat "$f"
+      rm "$f"
+    }
+    # LDAPResult: response type, result code, matched DN, message, extra bytes.
+    result() {
+      { hex 0a 01 "$2"; printf %s "$3" | tlv 04; printf %s "$4" | tlv 04; cat "${5:-/dev/null}"; } | tlv "$1"
+    }
+    attribute() { { printf %s "$1" | tlv 04; printf %s "$2" | tlv 04 | tlv 31; } | tlv 30; }
+    entry() {
+      { printf %s "$1" | tlv 04; { attribute cn "$2"; attribute mail "$3"; } | tlv 30; } | tlv 64
+    }
+    SH
+    cat > serve.sh <<'SH'
+    . ./ber.sh
+    byte() { dd bs=1 count=1 2> /dev/null | od -An -v -tu1 | tr -d ' \n'; }
+    send() { { hex 02 01 "$id"; cat; } | tlv 30; }
+    people=ou=people,dc=example,dc=com
+    printf %s "dn:uid=ada,$people" | tlv 8b > whoami.bin
+    printf %s n3w-Pass | tlv 80 | tlv 30 | tlv 8b > password.bin
+    { hex 0a 01 00; printf '' | tlv 04; } | tlv 30 | tlv 8b > verified.bin
+    while tag=$(byte) && [ -n "$tag" ]; do
+      size=$(byte)
+      if [ "$size" -gt 128 ]; then
+        i=$((size - 128)) size=0
+        while [ "$i" -gt 0 ]; do size=$((size * 256 + $(byte))) i=$((i - 1)); done
+      fi
+      dd bs=1 count="$size" of="request.$$" 2> /dev/null
+      # shellcheck disable=SC2046
+      set -- $(od -An -v -tx1 "request.$$")
+      id=$3
+      text=$(tr -cd ' -~' < "request.$$")
+      echo "$4 $text" >> requests.log
+      case "$4 $text" in
+        60*eve* | 60*SCRAM* | 60*DIGEST*) result 61 31 '' 'wrong password' | send ;;
+        60*) result 61 00 '' '' | send ;;
+        63*missing*) result 65 20 dc=example,dc=com '' | send ;;
+        63*)
+          entry "uid=ada,$people" 'Ada Lovelace' ada@example.com | send
+          entry "uid=zoe,$people" 'Zoë' zoe@example.com | send
+          result 65 00 '' '' | send ;;
+        66*) result 67 00 '' '' | send ;;
+        68*) result 69 44 '' 'already there' | send ;;
+        4a*) result 6b 00 '' '' | send ;;
+        6c*) result 6d 00 '' '' | send ;;
+        6e*Lovelace*) result 6f 06 '' '' | send ;;
+        6e*) result 6f 05 '' '' | send ;;
+        77*4203.1.11.3*) result 78 00 '' '' whoami.bin | send ;;
+        77*4203.1.11.1*) result 78 00 '' '' password.bin | send ;;
+        77*4203.666.6.5*) result 78 00 '' '' verified.bin | send ;;
+        77*) result 78 02 '' 'unknown operation' | send ;;
+        *) exit ;;
+      esac
+    done
+    SH
+    cat > start.sh <<'SH'
+    # Waits until the port $1 (in hex) of 127.0.0.1 is open.
+    listening() {
+      i=0
+      until grep -q " 0100007F:$1 00000000:0000 0A " /proc/net/tcp; do
+        i=$((i + 1))
+        test "$i" -le 100 || { echo "nothing listens on port 0x$1 of 127.0.0.1" >&2; exit 1; }
+        sleep 0.1
+      done
+    }
+    if command -v perl > /dev/null; then
+      perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 3890, Listen => 5, ReuseAddr => 1) or die "listen: $@\n";
+        $SIG{CHLD} = "IGNORE";
+        while (my $c = $s->accept) {
+          if (!fork) {
+            open(STDIN, "<&", $c) or die "stdin: $!\n";
+            open(STDOUT, ">&", $c) or die "stdout: $!\n";
+            exec "sh", "serve.sh";
+          }
+          close $c;
+        }' &
+    else
+      nc -lk -s 127.0.0.1 -p 3890 -e sh serve.sh &
+    fi
+    server=$!
+    listening 0F32
+    SH
+  - |
+    # The tools against the scripted server. This shows the requests they send and
+    # how they print the replies. The build runs them against a real slapd.
+    # shellcheck disable=SC1091
+    . ./start.sh
+    fail() { echo "$1" >&2; shift; cat "$@" >&2; exit 1; }
+    sent() { grep -q -- "$1" requests.log || fail "no request matches '$1':" requests.log; }
+    people=ou=people,dc=example,dc=com
+    # libldap reads ldaprc in the working directory. LDAPURI overrides it.
+    mkdir settings
+    printf 'URI ldap://127.0.0.1:3890\nBASE %s\n' "$people" > settings/ldaprc
+    printf '%s\n' "dn: uid=ada,$people" 'cn: Ada Lovelace' 'mail: ada@example.com' '' \
+      "dn: uid=zoe,$people" 'cn:: Wm/Dqw==' 'mail: zoe@example.com' '' > search.want
+    (cd settings && ldapsearch -x -LLL '(objectClass=person)' cn mail) > search.txt 2> search.err \
+      || fail "ldapsearch exited with $?:" search.txt search.err requests.log
+    cmp search.want search.txt || fail 'ldapsearch printed:' search.txt search.err
+    sent "^63 .*$people.*objectClass.*person.*cn.*mail"
+    if (cd settings && LDAPURI=ldap://127.0.0.1:3899 ldapsearch -x) > other.txt 2>&1; then fail 'LDAPURI was ignored:' other.txt; fi
+    export LDAPURI=ldap://127.0.0.1:3890
+    # Runs a tool as the administrator and compares the exit code and the output.
+    run() {
+      code=$1 tool=$2; shift 2
+      rc=0
+      "$tool" -x -D cn=admin,dc=example,dc=com -w secret "$@" > out.txt 2> err.txt || rc=$?
+      [ "$rc" = "$code" ] || fail "$tool exited with $rc, not $code:" out.txt err.txt requests.log
+    }
+    printed() { printf '%s\n' "$@" | cmp - out.txt || fail 'the tool printed:' out.txt err.txt; }
+    run 0 ldapwhoami
+    printed "dn:uid=ada,$people"
+    sent '^60 .*cn=admin,dc=example,dc=com.*secret'
+    run 32 ldapsearch -LLL -b ou=missing,dc=example,dc=com
+    grep -Fq 'No such object (32)' err.txt || fail 'ldapsearch printed for a missing entry:' err.txt
+    run 0 ldapmodify -f change.ldif
+    printed "modifying entry \"uid=ada,$people\"" ''
+    sent "^66 .*uid=ada,$people.*mail.*ada@example.org.*description.*Countess"
+    run 68 ldapadd -f people.ldif
+    grep -Fq 'ldap_add: Already exists (68)' err.txt || fail 'ldapadd printed for an existing entry:' err.txt
+    sent "^68 .*uid=ada,$people.*inetOrgPerson.*Lovelace"
+    run 0 ldapmodrdn -r "uid=ada,$people" uid=al
+    sent "^6c .*uid=ada,$people.*uid=al"
+    run 0 ldapdelete "uid=zoe,$people"
+    sent "^4a .*uid=zoe,$people"
+    run 6 ldapcompare "uid=ada,$people" sn:Lovelace
+    printed TRUE
+    run 5 ldapcompare "uid=ada,$people" sn:Byron
+    printed FALSE
+    run 0 ldappasswd "uid=ada,$people"
+    printed 'New password: n3w-Pass'
+    run 0 ldapexop whoami
+    printed "dn:uid=ada,$people"
+    run 0 ldapvc "uid=ada,$people" secret
+    test ! -s out.txt || fail 'ldapvc printed for the right password:' out.txt
+    sent "^77 .*4203.666.6.5.*uid=ada,$people.*secret"
+    printf %s wrong > password.txt
+    rc=0
+    ldapwhoami -x -D "uid=eve,$people" -y password.txt > eve.txt 2>&1 || rc=$?
+    if [ "$rc" != 49 ] || ! grep -Fq 'ldap_bind: Invalid credentials (49)' eve.txt; then fail "ldapwhoami exited with $rc for a wrong password:" eve.txt; fi
+    kill "$server"
+  - |
+    # SASL mechanisms are plugins of the distro's Cyrus SASL. The scripted server
+    # refuses all of them but PLAIN, after the client has loaded the plugin.
+    # shellcheck disable=SC1091
+    . ./start.sh
+    fail() { echo "$1" >&2; shift; cat "$@" >&2; exit 1; }
+    export LDAPURI=ldap://127.0.0.1:3890
+    # Without a Kerberos ticket, GSSAPI stops before it sends anything.
+    for want in 'PLAIN 0' 'SCRAM-SHA-1 49' 'SCRAM-SHA-256 49' 'SCRAM-SHA-512 49' 'DIGEST-MD5 49' 'GSSAPI 254'; do
+      mech=${want% *} code=${want#* }
+      : > requests.log
+      rc=0
+      KRB5CCNAME=/work/no-ticket ldapwhoami -N -Q -O none -Y "$mech" -U ada -w secret > sasl.txt 2>&1 || rc=$?
+      [ "$rc" = "$code" ] || fail "ldapwhoami -Y $mech exited with $rc, not $code:" sasl.txt requests.log
+      case $mech in
+        PLAIN) request="PLAIN.*ada.*secret" ;;
+        SCRAM-*) request="$mech.*n=ada,r=" ;;
+        GSSAPI) request='' ;;
+        *) request=$mech ;;
+      esac
+      if [ "$mech" = GSSAPI ]; then
+        grep -Fq 'GSSAPI Error' sasl.txt || fail 'GSSAPI failed for another reason than the ticket:' sasl.txt
+      else
+        grep -q "^60 .*$request" requests.log || fail "no $mech bind:" sasl.txt requests.log
+      fi
+    done
+    kill "$server"
+    # ldaps:// against the same server behind the openssl command, which only the
+    # Ubuntu image has.
+    command -v openssl > /dev/null || exit 0
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=ldap1 \
+      -addext subjectAltName=IP:127.0.0.1 -keyout key.pem -out cert.pem 2> req.log || { cat req.log >&2; exit 1; }
+    mkfifo to from
+    # Runs ldapwhoami with the variable $1 against a server that takes one connection.
+    over_tls() {
+      : > requests.log
+      sh serve.sh < to > from &
+      openssl s_server -accept 127.0.0.1:3891 -naccept 1 -cert cert.pem -key key.pem -quiet > to < from 2> s_server.log &
+      tls=$!
+      listening 0F33
+      rc=0
+      env "$1" timeout 60 ldapwhoami -x -H ldaps://127.0.0.1:3891 > tls.txt 2>&1 || rc=$?
+      kill "$tls" 2> /dev/null || true
+      wait
+    }
+    over_tls LDAPTLS_CACERT=/work/cert.pem
+    if [ "$rc" != 0 ] || ! grep -Fxq dn:uid=ada,ou=people,dc=example,dc=com tls.txt; then
+      fail "ldapwhoami over TLS exited with $rc:" tls.txt s_server.log requests.log
+    fi
+    # Without LDAPTLS_CACERT the certificate is checked against the image's CAs.
+    over_tls LDAPTLS_REQCERT=demand
+    if [ "$rc" != 1 ] || [ -s requests.log ]; then
+      fail "ldapwhoami exited with $rc for a certificate it cannot verify:" tls.txt s_server.log requests.log
+    fi
+    grep -Fq 'certificate verify failed' tls.txt || fail 'ldapwhoami printed for that certificate:' tls.txt
+examples:
+  - title: Search a directory for a user and print two attributes
+    command: docker run --rm -it ghcr.io/randomcontainers/openldap-client -H ldaps://<server> -x -D <bind DN> -W -LLL -b <base DN> '(uid=<user>)' cn mail
+  - title: Check a login and print who the server takes you for
+    command: docker run --rm -it --entrypoint ldapwhoami ghcr.io/randomcontainers/openldap-client -H ldaps://<server> -x -D <bind DN> -W
+  - title: Apply the changes in an LDIF file, with the password in a file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint ldapmodify ghcr.io/randomcontainers/openldap-client -H ldaps://<server> -x -D <bind DN> -y password.txt -f change.ldif
+  - title: Check the syntax of an LDIF file without a server
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint ldapadd ghcr.io/randomcontainers/openldap-client -n -f people.ldif
+  - title: Search over StartTLS with your own certificate authority
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -e LDAPTLS_CACERT=/work/ca.pem ghcr.io/randomcontainers/openldap-client -H ldap://<server> -ZZ -x -LLL -b <base DN>
