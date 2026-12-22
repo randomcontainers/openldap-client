@@ -1,0 +1,177 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=alpine:3.24
+
+FROM ${BASE_IMAGE} AS source
+RUN apk add --no-cache gpgv
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-${VERSION}.tgz /src/
+ADD https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-${VERSION}.tgz.asc /src/
+# The OpenLDAP project's release signing key, from
+# https://www.openldap.org/software/download/OpenLDAP/gpg-pubkey.txt:
+#   3CE2 69B5 398B C8B7 8564  5E98 7F67 D5FD 1CE1 CBCE  OpenLDAP Project
+# A release signed with any other key fails here until that key is added to
+# keys/openldap-release.gpg.
+COPY keys/openldap-release.gpg /tmp/openldap-release.gpg
+WORKDIR /src
+RUN set -eu; \
+    gpgv --keyring /tmp/openldap-release.gpg "openldap-${VERSION}.tgz.asc" "openldap-${VERSION}.tgz"; \
+    mkdir openldap; \
+    tar -xzf "openldap-${VERSION}.tgz" -C openldap --strip-components=1
+
+FROM ${BASE_IMAGE} AS build
+SHELL ["/bin/ash", "-euo", "pipefail", "-c"]
+# The krb5 and cyrus-sasl packages, apart from cyrus-sasl-dev, and the openssl
+# command are for the tests. The Kerberos server is MIT's, and Alpine's GSSAPI
+# plugin uses Heimdal's client library.
+RUN apk add --no-cache \
+      build-base \
+      cyrus-sasl \
+      cyrus-sasl-dev \
+      cyrus-sasl-gssapiv2 \
+      cyrus-sasl-scram \
+      krb5 \
+      krb5-server \
+      openssl \
+      openssl-dev \
+      pkgconf \
+      scanelf
+
+COPY --link --from=source /src/openldap /src/openldap
+WORKDIR /src/openldap
+# --disable-shared puts OpenLDAP's own libldap and liblber into each tool.
+# slapd is built only for the tests below and is not in the image. The tools
+# print the date they were compiled, which is taken from the release's files,
+# so every build of a release prints the same date.
+ARG JOBS
+RUN set -- \
+      --prefix=/usr/local \
+      --sysconfdir=/usr/local/etc \
+      --disable-shared \
+      --with-cyrus-sasl \
+      --with-tls=openssl \
+      --without-fetch \
+      --without-systemd; \
+    echo "$*" > /tmp/configure-options; \
+    SOURCE_DATE_EPOCH="$(stat -c %Y CHANGES)"; \
+    export SOURCE_DATE_EPOCH; \
+    ./configure "$@"; \
+    for dir in include libraries clients servers; do \
+      make -C "$dir" depend; \
+      make -C "$dir" -j"${JOBS:-$(nproc)}"; \
+    done; \
+    install -d /out/usr/local/bin /out/usr/local/etc/openldap; \
+    for tool in ldapcompare ldapdelete ldapexop ldapmodify ldapmodrdn ldappasswd ldapsearch ldapurl ldapvc ldapwhoami; do \
+      install -m 0755 -s "clients/tools/$tool" /out/usr/local/bin/; \
+    done; \
+    ln -s ldapmodify /out/usr/local/bin/ldapadd; \
+    install -m 0644 libraries/libldap/ldap.conf /out/usr/local/etc/openldap/
+
+# OpenLDAP's own tests that run the tools against slapd: searches, changes,
+# passwords, TLS, and logins with a client certificate, SCRAM and Kerberos.
+# A test that lacks something it needs is skipped with exit code 0, so its
+# last line is checked. slapd reserves memory for every file it may open, and
+# containers often have a very high limit. POSIX sh has no ulimit -n, but bash
+# and ash do.
+WORKDIR /src/openldap/tests
+# hadolint ignore=SC3045
+RUN make -C progs ldif-filter; \
+    ulimit -n 1024; \
+    for name in \
+      test000-rootdse \
+      test002-populate \
+      test003-search \
+      test004-modify \
+      test005-modrdn \
+      test010-passwd \
+      test014-whoami \
+      test015-xsearch \
+      test067-tls \
+      test068-sasl-tls-external \
+      test076-authid-rewrite \
+      test077-sasl-gssapi; \
+    do \
+      rc=0; \
+      ./run -b mdb "$name" > /tmp/test.log 2>&1 || rc=$?; \
+      if [ "$rc" != 0 ] || ! grep -Fq '>>>>> Test succeeded' /tmp/test.log; then \
+        cat /tmp/test.log >&2; \
+        echo "$name failed or was skipped (exit code $rc)" >&2; \
+        exit 1; \
+      fi; \
+      echo "$name passed"; \
+    done
+WORKDIR /src/openldap
+
+# The tools have to use the libldap they were built with, and the distro's
+# Cyrus SASL and OpenSSL.
+RUN for tool in /out/usr/local/bin/*; do \
+      scanelf --needed --nobanner --format '%n#p' "$tool" | tr ',' '\n' > /tmp/needed; \
+      if grep -E 'libldap|liblber' /tmp/needed; then echo "${tool##*/} links a shared libldap" >&2; exit 1; fi; \
+      if [ "${tool##*/}" = ldapurl ]; then continue; fi; \
+      for lib in libsasl2.so libssl.so libcrypto.so; do \
+        grep -Fq "$lib" /tmp/needed \
+          || { cat /tmp/needed >&2; echo "${tool##*/} does not link $lib" >&2; exit 1; }; \
+      done; \
+    done
+
+ARG BASE_IMAGE
+ARG VERSION
+ARG SOURCE_SHA256
+# runtime-deps lists the so: names the tools need, plus the packages in
+# runtime-deps.alpine.
+# LICENSE is version 2.8 of the OpenLDAP Public License. COPYRIGHT has the
+# notices of the University of Michigan and other contributors. The notices of
+# code under other terms are cut from its source files.
+RUN --mount=type=bind,source=runtime-deps.alpine,target=/tmp/runtime-deps.extra \
+    export LC_ALL=C; \
+    meta=/out/usr/local/share/randomcontainers/openldap-client; \
+    mkdir -p "$meta/licenses"; \
+    cp LICENSE COPYRIGHT build/LICENSE-2.0.1 "$meta/licenses/"; \
+    grep -q 'Version 2.8, 17 August 2003' "$meta/licenses/LICENSE"; \
+    grep -q 'University of Michigan at Ann Arbor' "$meta/licenses/COPYRIGHT"; \
+    grep -q 'Version 2.0.1, 21 December 1999' "$meta/licenses/LICENSE-2.0.1"; \
+    for n in 'libraries/liblutil/base64.c:Internet Software Consortium' 'include/ldap_queue.h:Regents of the University of California' 'libraries/libldap/os-local.c:PADL Software'; do \
+      file=${n%%:*}; \
+      awk -v name="${n#*:}" ' \
+        /^\/\*/ { text = ""; open = 1 } \
+        open { text = text $0 "\n" } \
+        open && /\*\// { open = 0; if (index(text, name)) { printf "%s", text; exit } } \
+      ' "$file" > "$meta/licenses/${file##*/}.txt"; \
+      test -s "$meta/licenses/${file##*/}.txt"; \
+    done; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-${VERSION}.tgz" \
+      "https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-${VERSION}.tgz.asc" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(cc --version | sed -n 1p)"; \
+      echo "openldap: ${VERSION} sha256:${SOURCE_SHA256}"; \
+      echo "configure: $(cat /tmp/configure-options)"; \
+      for pc in libsasl2 openssl; do \
+        echo "${pc}: $(pkg-config --modversion "$pc")"; \
+      done; \
+    } > "$meta/buildinfo"; \
+    scanelf --needed --nobanner --format '%n#p' --recursive /out/usr/local | tr ',' '\n' | sort -u > /tmp/needed; \
+    while read -r so; do \
+      if [ -n "$so" ] && [ -z "$(find /out -name "$so" -print -quit)" ]; then echo "so:$so"; fi; \
+    done < /tmp/needed > /tmp/elf-deps; \
+    test -s /tmp/elf-deps; \
+    sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/openldap-client/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    xargs apk add --no-cache ca-certificates tini tzdata < /tmp/runtime-deps; \
+    addgroup -g 1000 app; \
+    adduser -D -u 1000 -G app app; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "ldapsearch"]
+CMD ["-VV"]
